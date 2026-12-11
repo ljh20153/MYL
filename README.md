@@ -1,4 +1,4 @@
-# MYL —— 命令行 Minecraft 下载器 / 启动器
+# MYL —— 命令行 Minecraft 下载器 / 启动器 //这是DeepSeek写的qwq
 
 一个只用 Python 标准库写的 Minecraft 启动器。没有图形界面，全部在命令行里完成：
 从 `1.0` 到最新正式版都能下载，下载完直接启动。
@@ -73,6 +73,9 @@ python myl.py config --isolation        # 再改回来
 关闭隔离后，`--gameDir` 会指向 `.minecraft` 根目录，和官方启动器的默认行为一致。
 `status` 会显示每个版本里已有多少个存档，方便确认隔离是否生效。
 
+开启隔离后，根目录只留共享资源（`assets` / `libraries` / `runtime` / `versions`），
+不会再有 `saves`、`options.txt`、`resourcepacks` 之类的东西——它们都在各自版本目录里。
+
 ## 它做了什么
 
 1. **版本清单**：读 `version_manifest_v2.json`，缓存一小时，`--refresh` 可强制刷新。
@@ -95,6 +98,7 @@ python myl.py config --isolation        # 再改回来
 ├── libraries/         # 依赖库
 ├── assets/            # 资源索引与对象库
 ├── runtime/           # 自动下载的 Java 运行时
+├── resources/         # 只有 1.5 及更老的版本需要（声音/语言）
 └── logs/              # 启动器记录的每次运行输出
 ```
 
