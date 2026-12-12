@@ -9,7 +9,15 @@ from pathlib import Path
 from . import net, versions
 from .config import Settings
 from .rules import RuleContext, rule_allowed
-from .util import ensure_dir, human_size, os_version_string, platform_info
+from .util import (
+    ensure_dir,
+    human_size,
+    loading,
+    os_version_string,
+    platform_info,
+    quiet_to_enabled,
+    quiet_to_silent,
+)
 
 # Never needed at runtime; skipping them keeps the natives folder clean.
 _NATIVE_EXCLUDE_PREFIXES = ("META-INF/",)
@@ -249,7 +257,7 @@ def install_version(
             net.download_many(
                 [(client["url"], jar_path, client.get("sha1"), client.get("size"))],
                 label=f"{version_id} 客户端",
-                enabled=not quiet,
+                enabled=quiet_to_enabled(quiet),
             )
             report.files += 1
             report.bytes += client.get("size", 0) or 0
@@ -265,21 +273,24 @@ def install_version(
             continue
         pending.append((url, dest, sha1, size))
     if pending:
-        net.download_many(pending, label=f"{version_id} 依赖库", enabled=not quiet, workers=settings.workers)
+        net.download_many(
+            pending, label=f"{version_id} 依赖库", enabled=quiet_to_enabled(quiet), workers=settings.workers
+        )
         report.files += len(pending)
         report.bytes += sum(size or 0 for _, _, _, size in pending)
 
     # --- natives ------------------------------------------------------
     natives_dir = settings.natives_dir(version_id)
     native_jars = [(settings.libraries_dir / rel, excludes) for rel, excludes in native_rel]
-    if refresh_natives and natives_dir.exists():
-        try:
-            shutil.rmtree(natives_dir)
-        except OSError:
-            pass
     present = [(jar, excludes) for jar, excludes in native_jars if jar.exists()]
     if present:
-        report.natives = extract_natives(present, natives_dir)
+        with loading("解压本地库（natives）", silent=quiet_to_silent(quiet)):
+            if refresh_natives and natives_dir.exists():
+                try:
+                    shutil.rmtree(natives_dir)
+                except OSError:
+                    pass
+            report.natives = extract_natives(present, natives_dir)
 
     # --- log4j config -------------------------------------------------
     log_cfg = versions.log_config(version)
@@ -289,20 +300,21 @@ def install_version(
             net.download_many(
                 [(log_cfg.url, path, log_cfg.sha1, None)],
                 label="日志配置",
-                enabled=not quiet,
+                enabled=quiet_to_enabled(quiet),
             )
 
     # --- assets -------------------------------------------------------
     if not skip_assets:
-        index = versions.fetch_asset_index(settings, version)
+        index = versions.fetch_asset_index(settings, version, quiet=quiet)
         tasks = plan_assets(settings, index)
         if tasks:
             net.download_many(
-                tasks, label=f"{version_id} 资源文件", enabled=not quiet, workers=settings.workers
+                tasks, label=f"{version_id} 资源文件", enabled=quiet_to_enabled(quiet), workers=settings.workers
             )
             report.files += len(tasks)
             report.bytes += sum(size or 0 for _, _, _, size in tasks)
         report.assets = len(index.objects)
-        build_virtual_assets(settings, index)
+        with loading("整理老版本资源目录", silent=quiet_to_silent(quiet)):
+            build_virtual_assets(settings, index)
 
     return report

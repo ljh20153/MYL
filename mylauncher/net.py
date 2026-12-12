@@ -16,9 +16,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .util import ensure_dir
+from .util import ensure_dir, human_size
 
 USER_AGENT = "MYL/1.0 (Minecraft launcher; +https://example.invalid/myl)"
+
+# Progress bars and any other one-line widget share this lock, because the
+# download pool runs in worker threads while a spinner may be animating.
+line_lock = threading.RLock()
 
 # Hosts that can be swapped for a Chinese mirror.
 MIRROR_HOSTS = (
@@ -149,7 +153,14 @@ def write_json(path: Path, data) -> None:
 
 
 class Progress:
-    """A single-line progress display that also works without a terminal."""
+    """A single-line progress display that also works without a terminal.
+
+    A batch is dominated by a few large files: the client jar alone can take a
+    minute on a slow link, and libraries are similar.  If the bar only moved
+    when a whole file finished, the terminal would look hung for a minute at a
+    time, so bytes are reported as they stream in and a heartbeat redraws the
+    line every half second even when nothing arrives.
+    """
 
     def __init__(self, label: str = "", *, enabled: bool | None = None) -> None:
         self.label = label
@@ -158,36 +169,85 @@ class Progress:
         self.done = 0
         self.files_done = 0
         self.files_total = 0
+        self._current = ""
         self._last_draw = 0.0
         self._last_pct = -1
         self._lock = threading.Lock()
+        self._started = time.monotonic()
+        self._speed = 0.0
+        self._speed_mark = (self._started, 0)
+        self._stop = threading.Event()
+        self._heartbeat: threading.Thread | None = None
+        self._finished = False
+
+    # -- lifecycle ------------------------------------------------------
+    def start(self) -> None:
+        if self._heartbeat is not None or self._finished:
+            return
+        if self.enabled:
+            self._heartbeat = threading.Thread(target=self._beat, daemon=True)
+            self._heartbeat.start()
+        elif self.label:
+            print(f"{self.label} ...", flush=True)
+
+    def _beat(self) -> None:
+        while not self._stop.wait(0.5):
+            with self._lock:
+                self._draw_locked(self._pct())
+
+    def _pct(self) -> int:
+        return self.done * 100 // self.total if self.total > 0 else 0
+
+    def set_current(self, name: str) -> None:
+        with self._lock:
+            self._current = name
 
     def add_total(self, amount: int) -> None:
-        self.total += max(0, amount)
+        with self._lock:
+            self.total += max(0, amount)
 
     def advance(self, amount: int, *, force: bool = False) -> None:
         with self._lock:
             self.done += max(0, amount)
             now = time.monotonic()
-            if not force and now - self._last_draw < 0.4:
+            if not force and now - self._last_draw < 0.2:
                 return
             self._last_draw = now
-            pct = self.done * 100 // self.total if self.total > 0 else 0
-            if pct == self._last_pct and not force:
-                return
-            self._last_pct = pct
-            self._draw_locked(pct)
+            self._last_pct = self._pct()
+            self._draw_locked(self._last_pct)
+
+    def _update_speed(self) -> None:
+        now = time.monotonic()
+        mark_at, mark_bytes = self._speed_mark
+        span = now - mark_at
+        if span >= 0.5:
+            instant = (self.done - mark_bytes) / span
+            # Smooth the estimate; a single slow chunk should not make it jump.
+            self._speed = instant if self._speed <= 0 else self._speed * 0.6 + instant * 0.4
+            self._speed_mark = (now, self.done)
+
+    def _line(self, pct: int) -> str:
+        bar_len = 20
+        filled = int(bar_len * self.done / self.total) if self.total > 0 else 0
+        bar = "#" * filled + "-" * (bar_len - filled)
+        parts = [f"{self.label}", f"[{bar}]", f"{pct:3d}%"]
+        if self.files_total:
+            parts.append(f"{self.files_done}/{self.files_total}")
+        if self._speed > 0:
+            parts.append(human_size(int(self._speed)) + "/s")
+        if self.total > 0:
+            parts.append(f"{human_size(self.done)}/{human_size(self.total)}")
+        return " ".join(p for p in parts if p)
 
     def _draw_locked(self, pct: int) -> None:
-        if self.total <= 0:
-            return
+        self._update_speed()
         if self.enabled:
-            bar_len = 24
-            filled = int(bar_len * self.done / self.total)
-            bar = "#" * filled + "-" * (bar_len - filled)
-            extra = f" {self.files_done}/{self.files_total}" if self.files_total else ""
-            sys.stdout.write(f"\r{self.label} [{bar}] {pct:3d}%{extra}   ")
-            sys.stdout.flush()
+            if self.total <= 0 and not self.files_total:
+                return
+            line = self._line(pct)
+            with line_lock:
+                sys.stdout.write("\r" + line[:78].ljust(78) + "\r")
+                sys.stdout.flush()
         elif pct != getattr(self, "_printed_pct", -10) and pct % 10 == 0:
             self._printed_pct = pct
             print(f"{self.label} {pct}%", flush=True)
@@ -196,21 +256,23 @@ class Progress:
         with self._lock:
             self.files_done += 1
             self.done += max(0, amount)
-            now = time.monotonic()
-            if now - self._last_draw < 0.5 and self.files_done < self.files_total:
-                return
-            self._last_draw = now
-            pct = self.done * 100 // self.total if self.total > 0 else 100
-            self._last_pct = pct
-            self._draw_locked(pct)
+            self._last_pct = self._pct()
+            self._draw_locked(self._last_pct)
 
     def finish(self) -> None:
+        self._stop.set()
+        if self._heartbeat is not None:
+            self._heartbeat.join(timeout=1.5)
+            self._heartbeat = None
         with self._lock:
-            self.done = self.total
-            if self.enabled and self.total > 0:
+            if self._finished:
+                return
+            self._finished = True
+            if self.enabled:
                 self._draw_locked(100)
-                sys.stdout.write("\n")
-                sys.stdout.flush()
+                with line_lock:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
 
 
 def download_file(
@@ -243,6 +305,7 @@ def download_file(
 
     part = dest.with_name(dest.name + ".part")
     last_error: Exception | None = None
+    reported = 0
     for attempt in range(retries):
         resume_from = part.stat().st_size if part.exists() else 0
         if size is not None and resume_from >= size:
@@ -256,6 +319,12 @@ def download_file(
                 if resume_from and getattr(resp, "status", 200) != 206:
                     resume_from = 0
                     part.unlink(missing_ok=True)
+                if progress is not None:
+                    progress.set_current(dest.name)
+                    # Bytes already on disk still belong to this file's share.
+                    if resume_from and reported < resume_from:
+                        progress.advance(resume_from - reported, force=True)
+                        reported = resume_from
                 mode = "ab" if resume_from else "wb"
                 with open(part, mode) as fh:
                     while True:
@@ -263,8 +332,9 @@ def download_file(
                         if not chunk:
                             break
                         fh.write(chunk)
-                        if progress:
+                        if progress is not None:
                             progress.advance(len(chunk))
+                            reported += len(chunk)
             break
         except urllib.error.HTTPError as exc:
             last_error = HttpError(url, exc.code, exc.reason)
@@ -320,17 +390,27 @@ def download_many(
         nonlocal completed
         url, dest, sha1, size = item
         try:
-            download_file(url, dest, sha1=sha1, size=size, progress=None, retries=retries)
+            download_file(
+                url,
+                dest,
+                sha1=sha1,
+                size=size,
+                progress=progress,
+                retries=retries,
+            )
         except BaseException as exc:  # noqa: BLE001 - re-raised below
             with lock:
                 errors.append(exc)
             return
         with lock:
             completed += 1
-            progress.file_done(size or 0)
+        # Called outside ``lock``: Progress has its own lock, and nesting the
+        # two in different orders is asking for a deadlock.
+        progress.file_done(0)
 
     pool_size = max(1, min(workers, 32, len(items)))
     try:
+        progress.start()
         with ThreadPoolExecutor(max_workers=pool_size) as pool:
             list(pool.map(worker, items))
     finally:

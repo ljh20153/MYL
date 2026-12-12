@@ -12,7 +12,7 @@ from pathlib import Path
 from . import APP_NAME, __version__, install, net, versions
 from .config import Settings
 from .rules import RuleContext, rule_allowed
-from .util import ensure_dir, offline_uuid, platform_info, quote_cmd
+from .util import ensure_dir, loading, offline_uuid, platform_info, quote_cmd, quiet_to_silent
 
 
 class LaunchError(Exception):
@@ -199,6 +199,7 @@ def launch(
     demo: bool = False,
     dry_run: bool = False,
     wait: bool = False,
+    quiet: bool = False,
 ) -> int:
     argv, _mapping = build_command(
         settings,
@@ -231,12 +232,13 @@ def launch(
     except OSError:
         log_fh = None
     try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=str(game_dir),
-            stdout=log_fh or None,
-            stderr=subprocess.STDOUT if log_fh else None,
-        )
+        with loading("启动 Java 进程", silent=quiet_to_silent(quiet)):
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(game_dir),
+                stdout=log_fh or None,
+                stderr=subprocess.STDOUT if log_fh else None,
+            )
     except OSError as exc:
         if log_fh:
             log_fh.close()

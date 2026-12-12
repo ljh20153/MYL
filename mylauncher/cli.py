@@ -8,8 +8,17 @@ import time
 from pathlib import Path
 
 from . import APP_NAME, __version__, install, java, launch, net, versions
-from .config import ConfigError, Settings, resolve_settings, update_config
-from .util import human_size, setup_console
+from .config import (
+    ConfigError,
+    Settings,
+    config_path,
+    load_raw,
+    normalize_java,
+    normalize_memory,
+    resolve_settings,
+    update_config,
+)
+from .util import ensure_dir, human_size, loading, quiet_to_silent, setup_console
 
 EPILOG = f"""{APP_NAME} {__version__} —— 命令行 Minecraft 启动器
 
@@ -37,13 +46,25 @@ def _settings(args) -> Settings:
 
 
 def _manifest(settings: Settings, args) -> versions.VersionManifest:
-    return versions.load_manifest(settings, refresh=getattr(args, "refresh", False))
+    return versions.load_manifest(
+        settings,
+        refresh=getattr(args, "refresh", False),
+        offline=getattr(args, "offline", False),
+        quiet=getattr(args, "quiet", False),
+    )
 
 
 def _load_version(settings: Settings, spec: str, args) -> dict:
     manifest = _manifest(settings, args)
     version_id = manifest.resolve_id(spec)
-    return versions.resolve_version(settings, version_id, manifest=manifest)
+    return versions.resolve_version(
+        settings,
+        version_id,
+        manifest=manifest,
+        refresh=getattr(args, "refresh", False),
+        offline=getattr(args, "offline", False),
+        quiet=getattr(args, "quiet", False),
+    )
 
 
 def _print_table(rows: list[list[str]], headers: list[str]) -> None:
@@ -185,7 +206,6 @@ def cmd_info(args) -> int:
 def cmd_install(args) -> int:
     settings = _settings(args)
     manifest = _manifest(settings, args)
-
     if args.all:
         targets = _release_range(manifest, args.start, args.end)
         if not targets:
@@ -231,11 +251,18 @@ def _release_range(manifest: versions.VersionManifest, start: str | None, end: s
 
 def _install_one(settings: Settings, version_id: str, args) -> None:
     started = time.time()
-    version = versions.resolve_version(settings, version_id, refresh=getattr(args, "refresh", False))
+    quiet = getattr(args, "quiet", False)
+    version = versions.resolve_version(
+        settings,
+        version_id,
+        refresh=getattr(args, "refresh", False),
+        offline=getattr(args, "offline", False),
+        quiet=quiet,
+    )
     report = install.install_version(
         settings,
         version,
-        quiet=getattr(args, "quiet", False),
+        quiet=quiet,
         skip_assets=getattr(args, "skip_assets", False),
     )
     elapsed = time.time() - started
@@ -247,10 +274,11 @@ def cmd_launch(args) -> int:
     settings = _settings(args)
     version = _load_version(settings, args.version, args)
     version_id = version["id"]
+    quiet = getattr(args, "quiet", False)
 
     if not settings.version_jar(version_id).exists() and not args.no_install:
         print(f"{version_id} 还没安装，先下载。")
-        install.install_version(settings, version, quiet=False)
+        install.install_version(settings, version, quiet=quiet)
     elif not settings.version_jar(version_id).exists():
         print(f"缺少 {version_id}.jar，请先运行 `myl install {version_id}`")
         return 1
@@ -265,6 +293,7 @@ def cmd_launch(args) -> int:
             component,
             refresh=getattr(args, "refresh", False),
             offline=getattr(args, "offline", False),
+            quiet=quiet,
         )
     except java.JavaError as exc:
         print(f"Java 问题: {exc}")
@@ -284,6 +313,7 @@ def cmd_launch(args) -> int:
             demo=args.demo,
             dry_run=args.dry_run,
             wait=args.wait,
+            quiet=quiet,
         )
     except launch.LaunchError as exc:
         print(f"启动失败: {exc}")
@@ -300,15 +330,21 @@ def cmd_status(args) -> int:
     print(settings.describe())
     print()
 
-    installed = []
-    if settings.versions_dir.exists():
-        for entry in sorted(settings.versions_dir.iterdir()):
-            if not entry.is_dir():
-                continue
-            jar = entry / f"{entry.name}.jar"
-            if not jar.exists():
-                continue
-            installed.append((entry.name, _size_of_dir(entry)))
+    show = quiet_to_silent(getattr(args, "quiet", False))
+
+    # Sizing every version and probing each runtime for its Java version both
+    # walk large trees / spawn java -version, so they need feedback too.
+    installed: list[tuple[str, int]] = []
+    with loading("扫描已安装的版本", silent=show):
+        if settings.versions_dir.exists():
+            for entry in sorted(settings.versions_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                jar = entry / f"{entry.name}.jar"
+                if not jar.exists():
+                    continue
+                installed.append((entry.name, _size_of_dir(entry)))
+
     if installed:
         print(f"已安装 {len(installed)} 个版本:")
         for name, size in installed:
@@ -322,12 +358,15 @@ def cmd_status(args) -> int:
     else:
         print("还没有安装任何版本。")
 
-    total = _size_of_dir(settings.root)
+    # Walking the whole game folder means tens of thousands of stat() calls.
+    with loading("统计磁盘占用", silent=show):
+        total = _size_of_dir(settings.root)
     print()
     print(f"游戏目录占用: {human_size(total)}")
     print(f"资源索引: {len(list((settings.assets_dir / 'indexes').glob('*.json'))) if settings.assets_dir.exists() else 0} 个")
 
-    runtimes = java.managed_runtimes(settings.runtime_dir)
+    with loading("检测已下载的 Java 运行时", silent=show):
+        runtimes = java.managed_runtimes(settings.runtime_dir)
     if runtimes:
         print("已下载的 Java 运行时: " + ", ".join(f"Java {major}" for major, _exe, _home in runtimes))
     else:
@@ -336,6 +375,28 @@ def cmd_status(args) -> int:
 
 
 def cmd_config(args) -> int:
+    if getattr(args, "unset", None):
+        conflicting = [
+            name
+            for name, value in (
+                ("--dir", args.dir),
+                ("--mirror", args.mirror),
+                ("--java", args.java),
+                ("--memory", args.memory),
+                ("--username", args.username),
+                ("--workers", args.workers),
+                ("--isolation", args.isolation_value),
+            )
+            if value is not None
+        ]
+        if conflicting:
+            print(
+                f"错误: --unset 不能和 {', '.join(conflicting)} 一起用",
+                file=sys.stderr,
+            )
+            return 2
+        return _unset_config(args)
+
     changes = {
         "root": str(Path(args.dir).expanduser()) if args.dir else None,
         "mirror": args.mirror,
@@ -346,14 +407,55 @@ def cmd_config(args) -> int:
         "isolation": args.isolation_value,
     }
     active = {k: v for k, v in changes.items() if v is not None}
+    try:
+        if "memory" in active:
+            active["memory"] = normalize_memory(active["memory"])
+        if "java" in active:
+            active["java"] = normalize_java(active["java"])
+        for key in ("username", "root"):
+            if key in active and not str(active[key]).strip():
+                raise ConfigError(f"{key} 不能为空")
+        if "workers" in active and not 1 <= active["workers"] <= 32:
+            raise ConfigError(f"下载线程数要在 1 到 32 之间，现在是 {active['workers']}")
+        if "root" in active:
+            # Creating it is cheap and turns an unusable path into a usable one.
+            ensure_dir(Path(active["root"]))
+    except (ConfigError, OSError) as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+
     if not active:
-        settings = _settings(args)
-        print(settings.describe())
+        print(_settings(args).describe())
         return 0
+
     update_config(active)
     print("已保存配置:")
     for key, value in active.items():
-        print(f"  {key} = {value}")
+        print(f"  {_CONFIG_LABELS.get(key, key)} = {value}")
+    print(f"\n写入 {config_path()}")
+    return 0
+
+
+_CONFIG_LABELS = {
+    "root": "游戏目录",
+    "mirror": "下载源",
+    "java": "Java",
+    "memory": "内存",
+    "username": "玩家名",
+    "workers": "下载线程",
+    "isolation": "版本隔离",
+}
+
+
+def _unset_config(args) -> int:
+    """Clear one saved key so the built-in default applies again."""
+    key = args.unset
+    raw = load_raw()
+    if key not in raw:
+        print(f"{_CONFIG_LABELS.get(key, key)} 本来就没设置，用的就是默认值")
+        return 0
+    update_config({key: None})
+    print(f"已清除 {_CONFIG_LABELS.get(key, key)}，恢复默认值")
     return 0
 
 
@@ -446,20 +548,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--height", type=int, help="窗口高度")
     p_launch.add_argument("--demo", action="store_true", help="以演示模式启动")
     p_launch.add_argument("--game-arg", action="append", metavar="ARG", help="附加给游戏的参数，可重复")
+    p_launch.add_argument("-q", "--quiet", action="store_true", help="不显示加载提示和下载进度")
     _common(p_launch)
     p_launch.set_defaults(func=cmd_launch)
 
     p_status = sub.add_parser("status", help="查看本地已安装的内容")
+    p_status.add_argument("-q", "--quiet", action="store_true", help="不显示加载提示")
     _common(p_status)
     p_status.set_defaults(func=cmd_status)
 
-    p_config = sub.add_parser("config", help="查看或修改默认设置")
-    p_config.add_argument("--dir")
-    p_config.add_argument("--mirror", choices=["official", "bmclapi"])
-    p_config.add_argument("--java")
-    p_config.add_argument("--memory")
-    p_config.add_argument("--username")
-    p_config.add_argument("--workers", type=int, help="并行下载线程数")
+    p_config = sub.add_parser(
+        "config",
+        help="查看或修改默认设置",
+        description="不带参数时显示当前设置；带参数时保存到配置文件。",
+        epilog=(
+            "举例:\n"
+            "  myl config --memory 4G --username Alex\n"
+            "  myl config --unset memory      恢复默认值\n"
+        ),
+    )
+    p_config.add_argument("--dir", metavar="路径", help="游戏目录，默认是启动器旁边的 .minecraft")
+    p_config.add_argument(
+        "--mirror",
+        choices=["official", "bmclapi"],
+        metavar="{official,bmclapi}",
+        help="下载源：official 是官方，bmclapi 是镜像（国内更快）",
+    )
+    p_config.add_argument("--java", metavar="路径", help="指定 java.exe 或 JDK 目录，不填则自动选择")
+    p_config.add_argument("--memory", metavar="大小", help="最大内存，例如 2G、4G、2048M")
+    p_config.add_argument("--username", metavar="名字", help="玩家名（离线模式）")
+    p_config.add_argument("--workers", type=int, metavar="数量", help="并行下载线程数，1 到 32，默认 8")
+    p_config.add_argument(
+        "--unset",
+        metavar="项",
+        choices=["root", "mirror", "java", "memory", "username", "workers", "isolation"],
+        help="清除某一项设置，恢复默认值",
+    )
     iso = p_config.add_mutually_exclusive_group()
     iso.add_argument(
         "--isolation",

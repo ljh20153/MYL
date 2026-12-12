@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from .util import ensure_dir
@@ -25,6 +26,49 @@ LOCAL_CONFIG = PROJECT_DIR / "myl.config.json"
 CONFIG_PATH = _USER_CONFIG
 
 _VALID_MIRRORS = ("official", "bmclapi")
+
+#: Memory strings the launcher accepts, in the two shapes Java understands:
+#: ``4G`` / ``2048M`` (a heap size) or a complete ``-Xmx4G`` style flag.
+_MEMORY_RE = re.compile(r"^-Xm[xs]\d+[kKmMgG]?$|^\d+[kKmMgG]?$")
+
+
+def normalize_memory(value: str) -> str:
+    """Validate a memory setting and return it in ``<size>[MG]`` form.
+
+    ``-Xmxabc`` reaches the JVM verbatim, so a typo here used to produce a
+    launcher whose every launch failed with an unreadable Java error.  Reject
+    it while the setting is being saved instead.
+    """
+    text = (value or "").strip()
+    if not text:
+        raise ConfigError("内存不能为空，例如 2G 或 2048M")
+    if not _MEMORY_RE.match(text):
+        raise ConfigError(f"内存格式不对: {value}（例如 2G、4G、2048M、-Xmx4G）")
+    # Store a bare heap size; launch.py adds the -Xmx prefix itself.
+    if text.lower().startswith("-xmx"):
+        return text[4:].upper()
+    if text.lower().startswith("-xms"):
+        raise ConfigError("这里填的是最大内存，请用 -Xmx 或直接写 4G")
+    return text.upper()
+
+
+def normalize_java(value: str) -> str:
+    """Accept a java executable, or a JDK/JRE home directory."""
+    text = (value or "").strip()
+    if not text:
+        raise ConfigError("Java 路径不能为空")
+    path = Path(text).expanduser()
+    if path.is_dir():
+        # A JDK home is the friendlier thing to paste; resolve it to the binary.
+        for rel in ("bin/java.exe", "bin/java"):
+            candidate = path / rel
+            if candidate.exists():
+                return str(candidate)
+        raise ConfigError(f"这个目录里没有 bin/java: {path}")
+    if not path.exists():
+        raise ConfigError(f"找不到这个 Java: {path}")
+    return str(path)
+
 
 
 def _config_candidates() -> list[Path]:
@@ -52,6 +96,11 @@ def _resolve_config_path(*, for_write: bool = False) -> Path:
 
 class ConfigError(Exception):
     pass
+
+
+def config_path() -> Path:
+    """The file the launcher is actually reading and writing."""
+    return _resolve_config_path()
 
 
 def load_raw() -> dict:
@@ -152,14 +201,18 @@ class Settings:
         return self.root
 
     def describe(self) -> str:
-        return (
-            f"游戏目录 : {self.root}\n"
-            f"版本隔离 : {'开启（每个版本独立存档/设置）' if self.isolation else '关闭（所有版本共用）'}\n"
-            f"Java     : {self.java or '自动选择'}\n"
-            f"内存     : {self.memory}\n"
-            f"下载源   : {self.mirror}\n"
-            f"玩家名   : {self.username}"
-        )
+        isolation = "开启（每个版本独立存档/设置）" if self.isolation else "关闭（所有版本共用）"
+        lines = [
+            f"游戏目录 : {self.root}",
+            f"版本隔离 : {isolation}",
+            f"Java     : {self.java or '自动选择'}",
+            f"内存     : {self.memory}",
+            f"下载源   : {self.mirror}",
+            f"玩家名   : {self.username}",
+            f"下载线程 : {self.workers}",
+            f"配置文件 : {config_path()}",
+        ]
+        return "\n".join(lines)
 
 
 def resolve_settings(args) -> Settings:

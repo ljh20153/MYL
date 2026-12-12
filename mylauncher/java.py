@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from . import net
-from .util import ensure_dir, platform_info
+from .util import ensure_dir, loading, platform_info, quiet_to_enabled, quiet_to_silent
 
 RUNTIME_ALL_URL = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json"
 
@@ -205,6 +205,7 @@ def install_runtime(
     refresh: bool = False,
     offline: bool = False,
     enabled: bool = True,
+    quiet: bool = False,
 ) -> Path:
     """Download a Mojang Java runtime and return its home directory."""
     if not enabled:
@@ -218,14 +219,16 @@ def install_runtime(
             if exe and detect_major(exe):
                 return candidate
 
-    manifest_url, version_name = _runtime_manifest_url(
-        component, refresh=refresh, offline=offline, cache_dir=settings.cache_dir
-    )
+    with loading(f"获取 Java {component} 运行时清单", silent=quiet_to_silent(quiet)):
+        manifest_url, version_name = _runtime_manifest_url(
+            component, refresh=refresh, offline=offline, cache_dir=settings.cache_dir
+        )
     target = home / version_name
     if java_exe_in(target):
         return target
 
-    man = net.fetch_json(manifest_url, timeout=60)
+    with loading(f"获取 Java {component} 文件列表", silent=quiet_to_silent(quiet)):
+        man = net.fetch_json(manifest_url, timeout=60)
     files: dict[str, dict] = man.get("files", {})
     tasks = []
     for rel_path, meta in files.items():
@@ -239,7 +242,9 @@ def install_runtime(
     if not tasks:
         raise JavaError(f"{component} 运行时清单为空")
 
-    net.download_many(tasks, label=f"下载 {component}", enabled=None, workers=settings.workers)
+    net.download_many(
+        tasks, label=f"下载 {component}", enabled=quiet_to_enabled(quiet), workers=settings.workers
+    )
     exe = java_exe_in(target)
     if not exe:
         raise JavaError(f"Java 运行时下载完成但找不到可执行文件: {target}")
@@ -253,6 +258,7 @@ def resolve_java(
     *,
     refresh: bool = False,
     offline: bool = False,
+    quiet: bool = False,
 ) -> Path:
     """Pick a suitable Java: explicit -> managed runtime -> system -> download."""
     if settings.java:
@@ -266,11 +272,14 @@ def resolve_java(
             raise JavaError(f"找不到指定的 Java: {explicit}")
         return explicit
 
-    managed = pick_managed(settings.runtime_dir, required_major)
-    if managed:
-        return managed
+    with loading(f"查找可用的 Java {required_major}", silent=quiet_to_silent(quiet)):
+        managed = pick_managed(settings.runtime_dir, required_major)
+        if managed:
+            return managed
 
-    system = find_system_java(required_major)
+        # Scanning Program Files runs ``java -version`` per candidate, which is
+        # the slowest thing the launcher does without downloading anything.
+        system = find_system_java(required_major)
     if system:
         return system
 
@@ -279,7 +288,14 @@ def resolve_java(
         raise JavaError(
             f"需要 Java {required_major}，本机没找到，且不知道对应的官方运行时；请用 --java 指定"
         )
-    home = install_runtime(settings, component, refresh=refresh, offline=offline, enabled=settings.java_download)
+    home = install_runtime(
+        settings,
+        component,
+        refresh=refresh,
+        offline=offline,
+        enabled=settings.java_download,
+        quiet=quiet,
+    )
     exe = java_exe_in(home)
     if not exe:
         raise JavaError(f"Java 运行时目录不完整: {home}")

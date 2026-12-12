@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import net
 from .config import Settings
-from .util import ensure_dir
+from .util import ensure_dir, loading, quiet_to_silent
 
 VERSION_MANIFEST_URL = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json"
 MANIFEST_MAX_AGE = 3600  # seconds
@@ -76,7 +76,13 @@ def _cache_path(settings: Settings) -> Path:
     return settings.cache_dir / "version_manifest_v2.json"
 
 
-def load_manifest(settings: Settings, *, refresh: bool = False, offline: bool = False) -> VersionManifest:
+def load_manifest(
+    settings: Settings,
+    *,
+    refresh: bool = False,
+    offline: bool = False,
+    quiet: bool = False,
+) -> VersionManifest:
     path = _cache_path(settings)
     if path.exists() and not refresh:
         age = time.time() - path.stat().st_mtime
@@ -88,7 +94,8 @@ def load_manifest(settings: Settings, *, refresh: bool = False, offline: bool = 
     if offline:
         raise VersionError("离线模式下没有可用的版本清单缓存，请先联网运行一次")
 
-    data = net.fetch_json(VERSION_MANIFEST_URL, timeout=40)
+    with loading("获取版本清单", silent=quiet_to_silent(quiet)):
+        data = net.fetch_json(VERSION_MANIFEST_URL, timeout=40)
     try:
         ensure_dir(path.parent)
         net.write_json(path, data)
@@ -101,7 +108,14 @@ def _version_json_path(settings: Settings, version_id: str) -> Path:
     return settings.version_json(version_id)
 
 
-def _download_version_json(settings: Settings, info: VersionInfo, *, refresh: bool = False, offline: bool = False) -> dict:
+def _download_version_json(
+    settings: Settings,
+    info: VersionInfo,
+    *,
+    refresh: bool = False,
+    offline: bool = False,
+    quiet: bool = False,
+) -> dict:
     path = _version_json_path(settings, info.id)
     if path.exists() and not refresh:
         try:
@@ -112,7 +126,8 @@ def _download_version_json(settings: Settings, info: VersionInfo, *, refresh: bo
         raise VersionError(f"离线模式下找不到 {info.id} 的版本 JSON，请先安装该版本")
     if not info.url:
         raise VersionError(f"{info.id} 没有提供版本 JSON 地址")
-    data = net.fetch_json(info.url, timeout=40)
+    with loading(f"获取 {info.id} 的版本信息", silent=quiet_to_silent(quiet)):
+        data = net.fetch_json(info.url, timeout=40)
     ensure_dir(path.parent)
     net.write_json(path, data)
     return data
@@ -125,9 +140,10 @@ def resolve_version(
     refresh: bool = False,
     offline: bool = False,
     manifest: VersionManifest | None = None,
+    quiet: bool = False,
 ) -> dict:
     """Load a version JSON and flatten the ``inheritsFrom`` chain."""
-    manifest = manifest or load_manifest(settings, refresh=refresh, offline=offline)
+    manifest = manifest or load_manifest(settings, refresh=refresh, offline=offline, quiet=quiet)
     info = manifest.get(version_id)
     if info is None:
         # Modded / local version, or not in the remote manifest.
@@ -136,7 +152,9 @@ def resolve_version(
             raise VersionError(f"版本 {version_id} 既不在官方清单中，本地也没有对应 JSON")
         data = net.read_json(local)
     else:
-        data = _download_version_json(settings, info, refresh=refresh, offline=offline)
+        data = _download_version_json(
+            settings, info, refresh=refresh, offline=offline, quiet=quiet
+        )
 
     chain = [data]
     seen = {version_id}
@@ -152,7 +170,9 @@ def resolve_version(
                 raise VersionError(f"缺少父版本 {parent} 的 JSON，请先安装 {parent}")
             parent_data = net.read_json(parent_path)
         else:
-            parent_data = _download_version_json(settings, parent_info, refresh=refresh, offline=offline)
+            parent_data = _download_version_json(
+                settings, parent_info, refresh=refresh, offline=offline, quiet=quiet
+            )
         chain.append(parent_data)
         parent = parent_data.get("inheritsFrom")
 
@@ -221,7 +241,14 @@ class AssetIndex:
         return self.virtual or self.map_to_resources
 
 
-def fetch_asset_index(settings: Settings, version: dict, *, refresh: bool = False, offline: bool = False) -> AssetIndex:
+def fetch_asset_index(
+    settings: Settings,
+    version: dict,
+    *,
+    refresh: bool = False,
+    offline: bool = False,
+    quiet: bool = False,
+) -> AssetIndex:
     index_meta = version.get("assetIndex") or {}
     index_id = index_meta.get("id") or version.get("assets") or "legacy"
     path = settings.assets_dir / "indexes" / f"{index_id}.json"
@@ -235,7 +262,8 @@ def fetch_asset_index(settings: Settings, version: dict, *, refresh: bool = Fals
     url = index_meta.get("url")
     if not url:
         raise VersionError("版本 JSON 中没有 assetIndex 下载地址")
-    data = net.fetch_json(url, timeout=60)
+    with loading(f"获取资源索引 {index_id}", silent=quiet_to_silent(quiet)):
+        data = net.fetch_json(url, timeout=60)
     ensure_dir(path.parent)
     net.write_json(path, data)
     return AssetIndex(data, index_id=index_id)
